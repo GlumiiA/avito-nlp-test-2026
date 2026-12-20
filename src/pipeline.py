@@ -1,4 +1,4 @@
-"""Из корня проекта запустите python -m src.pipeline [--predict-only]."""
+"""Из корня проекта запустите python -m src.pipeline [--include-val | --predict-only]."""
 
 import argparse
 import csv
@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
-from .data import NONE, VERTICALS, checked_split
+from .data import NONE, VERTICALS, checked_split, read_refit_val
 from .extractive_qa import MAX_ANSWER, MAX_LENGTH, MODEL, OVERLAP, REVISION, encode, training_rows
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +34,7 @@ def base_model():
     return prepare_encoder(snapshot, ROOT / ".cache/qa_08"), tokenizer
 
 
-def train_models(artifacts, device):
+def train_models(artifacts, device, *, include_val=False):
     import torch
 
     from .qa_training import load_model, train_epoch
@@ -43,14 +43,21 @@ def train_models(artifacts, device):
     if len(folds) != CONFIG["folds"]:
         raise ValueError("Число фолдов отличается от конфигурации")
     keys = dev + holdout
+    splits = {f"fold_{i}": fit for i, (fit, _) in enumerate(folds, 1)}
+    if CONFIG["full_train"]:
+        splits["full_train"] = keys
+    cfg = CONFIG.copy()
+    if include_val:
+        val = read_refit_val(ROOT / "data/val.csv", train)
+        train.update(val)
+        keys = keys + list(val)
+        splits["train_val"] = keys
+        cfg["include_val"] = True
     source, tokenizer = base_model()
     examples = {k: encode(tokenizer, *train[k][:2]) for k in keys}
     gold = {k: (train[k][0], train[k][2]) for k in keys}
     artifacts.mkdir()
     tokenizer.save_pretrained(artifacts / "tokenizer")
-    splits = {f"fold_{i}": fit for i, (fit, _) in enumerate(folds, 1)}
-    if CONFIG["full_train"]:
-        splits["full_train"] = keys
     for name, fit in splits.items():
         folder = artifacts / name
         rows = list(training_rows(fit, examples, gold))
@@ -60,7 +67,7 @@ def train_models(artifacts, device):
             train_epoch(model, optimizer, rows, CONFIG, epoch, folder)
         model.save_pretrained(folder)
         del model, optimizer
-    (artifacts / "config.json").write_text(json.dumps(CONFIG, indent=2), encoding="utf-8")
+    (artifacts / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
 
 def read_input(path):
@@ -143,6 +150,8 @@ def infer(chats, artifacts, cfg, device):
     names = [f"fold_{i}" for i in range(1, cfg["folds"] + 1)]
     if cfg["full_train"]:
         names.append("full_train")
+    if cfg.get("include_val"):
+        names.insert(0, "train_val")
     for name in names:
         folder = artifacts / name
         print(f"QA {name} · начало", flush=True)
@@ -171,7 +180,10 @@ def infer(chats, artifacts, cfg, device):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--predict-only", action="store_true", help="Загрузить модели из artifacts/")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--include-val", action="store_true",
+                      help="Добавить шестую модель, обученную на train и val")
+    mode.add_argument("--predict-only", action="store_true", help="Загрузить модели из artifacts/")
     args = parser.parse_args()
     output = ROOT / "answer.csv"
     artifacts = ROOT / "artifacts"
@@ -182,6 +194,9 @@ def main():
     if args.predict_only and not (artifacts / "config.json").is_file():
         parser.error("Нет готового комплекта в artifacts/. Сначала обучите модели.")
 
+    if args.include_val and not (ROOT / "data/val.csv").is_file():
+        parser.error("Для --include-val положите исходный val.csv в data/")
+
     import torch
 
     device = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -190,9 +205,9 @@ def main():
     print("Устройство", device, flush=True)
     chats = read_input(ROOT / "data/test.csv")
     if not args.predict_only:
-        train_models(artifacts, device)
+        train_models(artifacts, device, include_val=args.include_val)
     cfg = json.loads((artifacts / "config.json").read_text(encoding="utf-8"))
-    if cfg != CONFIG:
+    if cfg not in (CONFIG, dict(CONFIG, include_val=True)):
         raise ValueError("Конфигурация моделей отличается от финальной")
     write_answer(output, chats, infer(chats, artifacts, cfg, device))
     print(f"Проверен {output.name} · {len(chats)} строк данных")

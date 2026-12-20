@@ -102,3 +102,24 @@ def checked_split(train_path, *, seed):
     ]:
         raise ValueError("Разбиение отличается от 02. Проверьте seed и версию sklearn")
     return train, dev, holdout, folds
+
+
+def read_refit_val(path, train):
+    """Проверить val для шестой модели. Два совпадения уже исключены из dev и holdout."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != (
+        "19d424038a373db9539ddcbbd61371c309a034bc66d46dbd2610403ff60823e6"
+    ):
+        raise ValueError("Для --include-val нужен исходный val.csv без пересохранения")
+    val, count, conflicts = read_train(raw)
+    if count != 3621 or len(val) != count or conflicts or train.keys() & val.keys():
+        raise ValueError("Проверьте число строк и уникальность ID в val")
+    by_text = {signature(m): (v, y) for v, m, y in val.values()}
+    overlaps = {k for k, (_, m, _) in train.items() if signature(m) in by_text}
+    if overlaps != known_overlaps(train):
+        raise ValueError("Изменились пересечения train и val")
+    for key in overlaps:
+        vertical, messages, target = train[key]
+        if by_text[signature(messages)] != (vertical, target):
+            raise ValueError("Разметка совпадающих диалогов различается")
+    return val

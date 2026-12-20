@@ -64,7 +64,13 @@ class SubmissionTest(unittest.TestCase):
 
 
 class EnsembleTests(unittest.TestCase):
-    def test_equal_logits_before_decoding(self):
+    def test_five_models(self):
+        self.check_ensemble(False)
+
+    def test_six_models(self):
+        self.check_ensemble(True)
+
+    def check_ensemble(self, include_val):
         from unittest.mock import Mock, patch
 
         import numpy as np
@@ -72,7 +78,12 @@ class EnsembleTests(unittest.TestCase):
         from src.pipeline import CONFIG, infer
 
         # Отдельная координата для каждой модели показывает её вес в среднем.
-        outputs = np.eye(5, 6, dtype=np.float32).reshape(5, 3, 2)
+        expected = ["fold_1", "fold_2", "fold_3", "fold_4", "full_train"]
+        cfg = CONFIG.copy()
+        if include_val:
+            expected.insert(0, "train_val")
+            cfg["include_val"] = True
+        outputs = np.eye(len(expected), 6, dtype=np.float32).reshape(-1, 3, 2)
         with (
             patch("transformers.AutoTokenizer.from_pretrained"),
             patch("transformers.AutoModelForQuestionAnswering.from_pretrained") as load,
@@ -83,9 +94,9 @@ class EnsembleTests(unittest.TestCase):
             load.return_value = (Mock(), {})
             decode.return_value = {"1": ("10", 0), "2": ("20", -0.01)}
             chats = {"1": ("Goods", []), "2": ("Services", [])}
-            result = infer(chats, Path("artifacts"), CONFIG, "cpu")
+            result = infer(chats, Path("artifacts"), cfg, "cpu")
         names = [call.args[0].name for call in load.call_args_list]
-        self.assertEqual(names, ["fold_1", "fold_2", "fold_3", "fold_4", "full_train"])
+        self.assertEqual(names, expected)
         decode.assert_called_once()
         np.testing.assert_allclose(decode.call_args.args[0], outputs.mean(axis=0))
         self.assertEqual(result, {"1": "10", "2": "NONE"})
